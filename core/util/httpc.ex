@@ -33,7 +33,8 @@ defmodule AntikytheraCore.Httpc do
   end
 
   @doc """
-  Size (`max_connections`) of the connection pool dedicated to an executor pool.
+  Size (`max_connections`) of the connection pool dedicated to an executor pool,
+  i.e. the maximum number of idle connections kept for reuse.
 
   Sized to the executor pool's total worker concurrency (action + http-streaming + async-job workers),
   multiplied by `#{@connection_pool_size_factor}` for headroom.
@@ -81,7 +82,7 @@ defmodule AntikytheraCore.Httpc do
   @typedoc """
   Current connection counts of a hackney connection pool.
 
-  - `:max`     - configured `max_connections`, i.e. the pool's capacity
+  - `:max`     - configured `max_connections`, i.e. the maximum number of idle connections kept for reuse
   - `:in_use`  - connections currently checked out for in-flight requests
   - `:free`    - idle keep-alive connections available for reuse
   """

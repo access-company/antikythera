@@ -10,6 +10,10 @@ defmodule Antikythera.Httpc do
   defun maximum_max_body() :: pos_integer, do: @maximum_max_body
 
   @max_retry_attempts 3
+  @default_recv_timeout 5000
+  @default_max_redirect 5
+  @redirect_statuses [301, 302, 303, 307, 308]
+  @file_body_chunk_size 1024 * 1024
 
   @moduledoc """
   HTTP client library.
@@ -30,12 +34,14 @@ defmodule Antikythera.Httpc do
   - `iolist` - Sends raw data list (for more details see [documentation for built-in types](https://hexdocs.pm/elixir/typespecs.html#built-in-types))
   - `{:form, [{key, value}]}` - Sends key-value data as x-www-form-urlencoded
   - `{:json, map}` - Converts map into JSON and sends as application/json
-  - `{:file, path}` - Sends given file contents
+  - `{:file, path}` - Sends given file contents. The file is read and sent in chunks, so that it is not loaded in memory at once.
+    The file is sent by HTTP/1.1 on a new connection, which is not taken from the connection pool (see `:pool`)
+    and is closed after the response is received.
 
   ## Options
 
   - `:timeout` - Timeout to establish a connection, in milliseconds. Default is `8000`.
-  - `:recv_timeout` - Timeout used when receiving a response. Default is `5000`.
+  - `:recv_timeout` - Timeout used when receiving a response. Default is `#{@default_recv_timeout}`.
   - `:params` - An enumerable of 2-tuples that will be URL-encoded and appended to the URL as query string parameters.
   - `:cookie` - An enumerable of name-value pairs of cookies. `Httpc` automatically URL-encodes the given names/values for you.
   - `:basic_auth` - A pair of `{username, password}` tuple to be used for HTTP basic authentication.
@@ -47,9 +53,19 @@ defmodule Antikythera.Httpc do
   - `:max_body` - Maximum content-length of the response body (compressed size if it's compressed).
     Defaults to `#{@default_max_body}` (#{div(@default_max_body, 1024 * 1024)}MB)
     and must not exceed #{div(@maximum_max_body, 1024 * 1024)}MB.
-    Responses having body larger than the specified size will be rejected with `{:error, :response_too_large}`.
+    Responses having body larger than the specified size will be rejected with `{:error, :body_too_large}`.
   - `:follow_redirect` - A boolean that causes redirects to be followed. Defaults to `false`.
+    A 307 or 308 response is followed by sending the same request to the new location.
+    A 301, 302 or 303 response is followed by sending a GET request (HEAD for a HEAD request) without body
+    and without `content-type`, `content-length`, `content-encoding` and `transfer-encoding` headers.
+    `authorization`, `cookie` and `host` headers and the `:basic_auth` and `:cookie` options are not sent to
+    a location of a different scheme, host or port.
+    A redirect response without `location` header results in `{:error, :no_location_header}`.
+    A redirect to a location whose scheme is not `http` or `https`, or which has no host,
+    results in `{:error, {:invalid_redirect_location, location}}`.
+    The body of a redirect response is also limited by `:max_body`.
   - `:max_redirect` - An integer denoting the maximum number of redirects to follow if `follow_redirect: true` is given.
+    Defaults to `#{@default_max_redirect}`. When exceeded, `{:error, {:max_redirect, max_redirect}}` is returned.
   - `:skip_body_decompression` - By default gzip-compressed body is automatically decompressed (i.e. defaults to `false`).
     Pass `skip_body_decompression: true` if compressed body is what you need.
   - `:connect_options` - Subset of TCP/IP options supported by the `gen_tcp` erlang module.
@@ -96,9 +112,24 @@ defmodule Antikythera.Httpc do
           |> R.map(fn json ->
             {json, Map.put(headers, "content-type", "application/json")}
           end)
+          |> R.map_error(fn e -> {:invalid, e.value} end)
+
+        {:file, path} ->
+          case File.stat(path) do
+            {:ok, %File.Stat{size: size}} ->
+              headers2 =
+                headers
+                |> Map.put_new("content-type", :mimerl.filename(path))
+                |> Map.put("content-length", Integer.to_string(size))
+
+              {:ok, {body, headers2}}
+
+            {:error, _reason} = error ->
+              error
+          end
 
         other_body ->
-          # {:form, l} and {:file, b} can be left as-is because hackney handles this internally
+          # {:form, l} can be left as-is because hackney handles this internally
           {:ok, {other_body, headers}}
       end
     end
@@ -157,9 +188,6 @@ defmodule Antikythera.Httpc do
     hackney_opts = hackney_options(options_map)
 
     ReqBody.convert_body_and_headers_by_body_type(body, headers_with_encoding)
-    |> R.map_error(fn e ->
-      {:invalid, e.value}
-    end)
     |> R.bind(fn {hackney_body, headers} ->
       request_impl(method, url_with_params, headers, hackney_body, hackney_opts, options_map)
     end)
@@ -216,16 +244,140 @@ defmodule Antikythera.Httpc do
   end)
 
   defp request_impl(method, url_with_params, headers, body, hackney_opts, options_map) do
-    send_request_with_retry(
+    redirects_left = if follow_redirects?(options_map), do: max_redirect(options_map)
+
+    send_request_with_redirects(
       method,
       url_with_params,
       Map.to_list(headers),
       body,
       hackney_opts,
       options_map,
-      0
+      redirects_left
     )
   end
+
+  defp follow_redirects?(options_map), do: options_map[:follow_redirect] == true
+
+  defp max_redirect(options_map) do
+    case Map.get(options_map, :max_redirect) || @default_max_redirect do
+      max when is_integer(max) and max >= 0 -> max
+    end
+  end
+
+  # Redirects are followed here rather than by hackney's `:follow_redirect`,
+  # since hackney doesn't send the request headers to the new location.
+  # The method change and the credential stripping follow hackney's `:follow_redirect`
+  # (`follow_redirect/10` and `maybe_strip_auth_on_redirect/3` in `hackney.erl`).
+  defp send_request_with_redirects(
+         method,
+         url,
+         headers_list,
+         body,
+         hackney_opts,
+         options_map,
+         redirects_left
+       ) do
+    result =
+      send_request_with_retry(method, url, headers_list, body, hackney_opts, options_map, 0)
+
+    case result do
+      {:ok, %Response{status: status} = response}
+      when status in @redirect_statuses and redirects_left != nil ->
+        follow_redirect(
+          response,
+          method,
+          url,
+          headers_list,
+          body,
+          hackney_opts,
+          options_map,
+          redirects_left
+        )
+
+      _ ->
+        result
+    end
+  end
+
+  defp follow_redirect(
+         %Response{status: status, headers: resp_headers},
+         method,
+         url,
+         headers_list,
+         body,
+         hackney_opts,
+         options_map,
+         redirects_left
+       ) do
+    case resp_headers do
+      %{"location" => _} when redirects_left == 0 ->
+        {:error, {:max_redirect, max_redirect(options_map)}}
+
+      %{"location" => location} ->
+        new_uri = URI.merge(url, location)
+
+        if redirectable_uri?(new_uri) do
+          new_url = URI.to_string(new_uri)
+
+          {new_method, new_headers_list, new_body} =
+            redirected_request(method, status, headers_list, body)
+
+          {new_headers_list2, new_hackney_opts} =
+            drop_credentials_for_other_origin(url, new_url, new_headers_list, hackney_opts)
+
+          send_request_with_redirects(
+            new_method,
+            new_url,
+            new_headers_list2,
+            new_body,
+            new_hackney_opts,
+            options_map,
+            redirects_left - 1
+          )
+        else
+          {:error, {:invalid_redirect_location, location}}
+        end
+
+      _no_location ->
+        {:error, :no_location_header}
+    end
+  end
+
+  # hackney accepts other schemes such as `http+unix`, which must not be reachable by a redirect.
+  defp redirectable_uri?(uri) do
+    case uri do
+      %URI{scheme: scheme, host: host}
+      when scheme in ["http", "https"] and host not in [nil, ""] ->
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  # Same as hackney's `:follow_redirect` except that the request headers are kept and HEAD is not changed to GET.
+  defp redirected_request(method, status, headers_list, body) when status in [307, 308],
+    do: {method, headers_list, body}
+
+  defp redirected_request(method, _status, headers_list, _body) do
+    new_method = if method == :head, do: :head, else: :get
+    body_headers = ["content-type", "content-length", "content-encoding", "transfer-encoding"]
+    {new_method, Enum.reject(headers_list, fn {name, _} -> name in body_headers end), ""}
+  end
+
+  defp drop_credentials_for_other_origin(url, new_url, headers_list, hackney_opts) do
+    if :hackney_url.same_origin(url, new_url) do
+      {headers_list, hackney_opts}
+    else
+      {
+        Enum.reject(headers_list, fn {name, _} -> name in ["authorization", "cookie", "host"] end),
+        Enum.reject(hackney_opts, &match?({name, _} when name in [:basic_auth, :cookie], &1))
+      }
+    end
+  end
+
+  defguardp is_file_body(body) when is_tuple(body) and elem(body, 0) == :file
 
   defp send_request_with_retry(
          method,
@@ -240,10 +392,10 @@ defmodule Antikythera.Httpc do
       {:ok, _} = ok ->
         ok
 
-      # A pooled connection has been closed on server side (e.g. keep-alive timeout).
-      # hackney returns `:einval` instead of `:closed` when the closure is notified after
-      # hackney checked the socket and before it sent the request, as the socket has already been discarded.
-      {:error, reason} when reason in [:closed, :einval] ->
+      # The connection has been closed, e.g. a pooled keep-alive connection closed by the server.
+      # `:einval` is the error of an operation on such an already-closed socket.
+      # A `{:file, path}` body is always sent on a new connection (see `hackney_request/5`), so it is not retried.
+      {:error, reason} when reason in [:closed, :einval] and not is_file_body(body) ->
         L.info(
           "{:error, #{inspect(reason)}} returned by hackney: attempts=#{attempts} url=#{url}"
         )
@@ -273,7 +425,7 @@ defmodule Antikythera.Httpc do
   end
 
   defp send_request(method, url, headers_list, body, hackney_opts, options_map) do
-    case :hackney.request(method, url, headers_list, body, hackney_opts) do
+    case hackney_request(method, url, headers_list, body, hackney_opts) do
       # HEAD method
       {:ok, resp_status, resp_headers} ->
         make_response(resp_status, resp_headers, "", options_map)
@@ -286,25 +438,86 @@ defmodule Antikythera.Httpc do
     end
   end
 
-  defp make_response(status, headers_list, body1, options_map) do
-    if byte_size(body1) <= options_map[:max_body] do
-      headers_grouped =
-        Enum.group_by(headers_list, fn {k, _} -> String.downcase(k) end, &elem(&1, 1))
+  # hackney doesn't send a `{:file, path}` body by itself, so the file is streamed in chunks.
+  # The file is sent by HTTP/1.1 on a new connection, which is closed after the response is received,
+  # to work around hackney's streaming request, which doesn't apply `:recv_timeout`
+  # to a reused connection nor wait for an HTTP/2 response with any timeout.
+  defp hackney_request(method, url, headers_list, {:file, path}, hackney_opts) do
+    case :hackney.request(method, url, headers_list, :stream, file_request_options(hackney_opts)) do
+      {:ok, conn} ->
+        result =
+          with :ok <- send_file(conn, path),
+               :ok <- :hackney.finish_send_body(conn),
+               {:ok, status, resp_headers, _conn} <- :hackney.start_response(conn),
+               {:ok, resp_body} <- :hackney.body(conn) do
+            {:ok, status, resp_headers, resp_body}
+          end
 
-      {body2, headers_map, cookies_map} =
-        make_response_impl(headers_grouped, body1, options_map[:skip_body_decompression])
+        :hackney.close(conn)
+        result
 
-      {:ok, %Response{status: status, body: body2, headers: headers_map, cookies: cookies_map}}
-    else
-      # The returned body might be truncated and thus we can't reliably uncompress the body if it's compressed.
-      # In this case we give up returning partial information and simply return an error.
-      {:error, :response_too_large}
+      {:error, _} = error ->
+        error
     end
+  end
+
+  defp hackney_request(method, url, headers_list, body, hackney_opts) do
+    :hackney.request(method, url, headers_list, body, hackney_opts)
+  end
+
+  defp file_request_options(hackney_opts) do
+    hackney_opts
+    |> List.keystore(:pool, 0, {:pool, false})
+    |> List.keystore(:protocols, 0, {:protocols, [:http1]})
+  end
+
+  defp send_file(conn, path) do
+    case File.open(path, [:read, :raw, :binary], &send_file_chunks(conn, &1)) do
+      {:ok, result} -> result
+      {:error, _} = error -> error
+    end
+  end
+
+  defp send_file_chunks(conn, io_device) do
+    with {:ok, chunk} <- :file.read(io_device, @file_body_chunk_size),
+         :ok <- :hackney.send_body(conn, chunk) do
+      send_file_chunks(conn, io_device)
+    else
+      :eof -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp make_response(status, headers_list, body1, options_map) do
+    headers_grouped =
+      Enum.group_by(headers_list, fn {k, _} -> String.downcase(k) end, &elem(&1, 1))
+
+    cond do
+      # A redirect response is not returned when redirects are followed;
+      # `follow_redirect/8` uses only its `location` header. Thus its body and cookies are not processed,
+      # so that they don't make the request fail. Its body size is still limited by hackney's `:max_body_size`.
+      status in @redirect_statuses and follow_redirects?(options_map) ->
+        headers_map = join_header_values(Map.delete(headers_grouped, "set-cookie"))
+        {:ok, %Response{status: status, body: "", headers: headers_map, cookies: %{}}}
+
+      byte_size(body1) <= options_map[:max_body] ->
+        {body2, headers_map, cookies_map} =
+          make_response_impl(headers_grouped, body1, options_map[:skip_body_decompression])
+
+        {:ok, %Response{status: status, body: body2, headers: headers_map, cookies: cookies_map}}
+
+      true ->
+        {:error, :body_too_large}
+    end
+  end
+
+  defp join_header_values(headers_grouped) do
+    MapUtil.map_values(headers_grouped, fn {_, vs} -> Enum.join(vs, ", ") end)
   end
 
   defp make_response_impl(headers_grouped1, body1, skip_body_decompression) do
     {cookie_strings, headers_grouped2} = Map.pop(headers_grouped1, "set-cookie", [])
-    headers_map1 = MapUtil.map_values(headers_grouped2, fn {_, vs} -> Enum.join(vs, ", ") end)
+    headers_map1 = join_header_values(headers_grouped2)
 
     {body2, headers_map2} =
       if body1 != "" and !skip_body_decompression and headers_map1["content-encoding"] == "gzip" do
@@ -328,17 +541,23 @@ defmodule Antikythera.Httpc do
   end
 
   defp normalize_options(options) do
-    options_map = Map.new(options)
+    options_map1 = Map.new(options)
 
-    case options_map[:max_body] do
-      nil -> Map.put(options_map, :max_body, @default_max_body)
-      max when max in 0..@maximum_max_body -> options_map
+    # `:recv_timeout` is always given to hackney, since hackney keeps the previous request's one on a reused connection.
+    options_map2 =
+      Map.put(options_map1, :recv_timeout, options_map1[:recv_timeout] || @default_recv_timeout)
+
+    case options_map2[:max_body] do
+      nil -> Map.put(options_map2, :max_body, @default_max_body)
+      max when max in 0..@maximum_max_body -> options_map2
     end
   end
 
   defp hackney_options(options_map) do
-    max_body = Map.fetch!(options_map, :max_body)
-    base_opts = [{:path_encode_fun, &encode_path/1}, {:max_body, max_body}, {:with_body, true}]
+    # hackney stops reading the body when it exceeds `:max_body_size`. Since hackney keeps `:max_body_size` per
+    # connection, which is shared by concurrent requests on HTTP/2, the request's `:max_body` is also checked by
+    # `make_response/4`.
+    base_opts = [{:path_encode_fun, &encode_path/1}, {:max_body_size, options_map[:max_body]}]
 
     Enum.reduce(options_map, base_opts, fn {k, v}, opts ->
       case convert_option(k, v) do
@@ -374,12 +593,8 @@ defmodule Antikythera.Httpc do
     :skip_ssl_verification, true ->
       :insecure
 
-    # :max_body is treated differently as it has the default value
-    :follow_redirect, true ->
-      {:follow_redirect, true}
-
-    :max_redirect, max ->
-      {:max_redirect, max}
+    # :max_body is given as `:max_body_size` by `hackney_options/1`
+    # :follow_redirect and :max_redirect are handled by `send_request_with_redirects/7`, not by hackney
 
     :connect_options, connect_options ->
       {:connect_options, Enum.filter(connect_options, &filter_hackney_connect_option/1)}
