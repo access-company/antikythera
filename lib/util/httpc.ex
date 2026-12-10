@@ -260,7 +260,7 @@ defmodule Antikythera.Httpc do
   defp follow_redirects?(options_map), do: options_map[:follow_redirect] == true
 
   defp max_redirect(options_map) do
-    case Map.get(options_map, :max_redirect) || @default_max_redirect do
+    case Map.get(options_map, :max_redirect, @default_max_redirect) do
       max when is_integer(max) and max >= 0 -> max
     end
   end

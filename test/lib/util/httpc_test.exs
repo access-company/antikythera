@@ -426,8 +426,10 @@ defmodule Antikythera.HttpcTest do
     end
 
     test "should reject an invalid :max_redirect only when following redirects" do
-      assert_raise CaseClauseError, fn ->
-        Httpc.get(@url, %{}, follow_redirect: true, max_redirect: -1)
+      for max_redirect <- [-1, false] do
+        assert_raise CaseClauseError, fn ->
+          Httpc.get(@url, %{}, follow_redirect: true, max_redirect: max_redirect)
+        end
       end
 
       expect_hackney_request(1, {:ok, 200, [], ""})
