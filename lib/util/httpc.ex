@@ -493,21 +493,21 @@ defmodule Antikythera.Httpc do
       Enum.group_by(headers_list, fn {k, _} -> String.downcase(k) end, &elem(&1, 1))
 
     cond do
+      byte_size(body1) > options_map[:max_body] ->
+        {:error, :body_too_large}
+
       # A redirect response is not returned when redirects are followed;
       # `follow_redirect/8` uses only its `location` header. Thus its body and cookies are not processed,
-      # so that they don't make the request fail. Its body size is still limited by hackney's `:max_body_size`.
+      # so that they don't make the request fail.
       status in @redirect_statuses and follow_redirects?(options_map) ->
         headers_map = join_header_values(Map.delete(headers_grouped, "set-cookie"))
         {:ok, %Response{status: status, body: "", headers: headers_map, cookies: %{}}}
 
-      byte_size(body1) <= options_map[:max_body] ->
+      true ->
         {body2, headers_map, cookies_map} =
           make_response_impl(headers_grouped, body1, options_map[:skip_body_decompression])
 
         {:ok, %Response{status: status, body: body2, headers: headers_map, cookies: cookies_map}}
-
-      true ->
-        {:error, :body_too_large}
     end
   end
 

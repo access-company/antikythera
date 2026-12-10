@@ -396,7 +396,7 @@ defmodule Antikythera.HttpcTest do
            {"Location", "/next"},
            {"Content-Encoding", "gzip"},
            {"Set-Cookie", "a=b"}
-         ], "not gzip and larger than max_body"}
+         ], "not gzip"}
       end)
 
       expect(:hackney, :request, fn :get, "http://example.com/next", _, _, _ ->
@@ -404,7 +404,15 @@ defmodule Antikythera.HttpcTest do
       end)
 
       assert {:ok, %Httpc.Response{status: 200, body: "ok"}} =
-               Httpc.get(@url, %{}, follow_redirect: true, max_body: 2)
+               Httpc.get(@url, %{}, follow_redirect: true)
+    end
+
+    test "should not follow a redirect whose body exceeds :max_body" do
+      expect(:hackney, :request, fn :get, @url, _, _, _ ->
+        {:ok, 302, [{"Location", "/next"}], "larger than max_body"}
+      end)
+
+      assert Httpc.get(@url, %{}, follow_redirect: true, max_body: 2) == {:error, :body_too_large}
     end
 
     test "should follow a redirect to a URL which is not an `Antikythera.Url.t`" do
