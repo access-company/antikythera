@@ -29,6 +29,16 @@ defmodule Antikythera.Controller.Plug do
 
       plug YourGear.SomePlug1, :do_something, [], [except: [:action_x, :action_y]]
       plug YourGear.SomePlug2, :do_something, [], [only: [:action_x]]
+
+  For an HTTP streaming action (`streaming: true` in the router), the action is called repeatedly until
+  `Antikythera.Conn.end_chunked/1` is called.
+  Plugs run only on the first call, i.e. before the action starts streaming with `Antikythera.Conn.send_chunked/3`.
+  Later calls receive the conn returned by the previous call, so values put in `assigns` by plugs are still available.
+  A plug that rejects a streaming request with `Antikythera.Conn.send_chunked/3` must also call `Antikythera.Conn.end_chunked/1`;
+  otherwise plugs run again on every later call.
+  If a check must be repeated while streaming (e.g. session expiry), do it in the action itself.
+  As the status and headers have already been sent, reject such a call by sending an error with `Antikythera.Conn.chunk/2`
+  and then calling `Antikythera.Conn.end_chunked/1`.
   """
 
   defmacro __using__(_opts) do
@@ -79,17 +89,40 @@ defmodule Antikythera.Controller.Plug do
     AntikytheraCore.GearLog.ContextHelper.set(conn)
 
     plugs =
-      Enum.filter(plugs_reversed, fn
-        {_, _, _, [], []} -> true
-        {_, _, _, except_actions, []} -> action not in except_actions
-        {_, _, _, [], only_actions} -> action in only_actions
-      end)
+      if action_streaming?(conn, controller, action) do
+        # Plugs have already let the first call of this streaming request through.
+        # Running them again would treat the status set by `send_chunked/3` as a halt.
+        []
+      else
+        Enum.filter(plugs_reversed, fn
+          {_, _, _, [], []} -> true
+          {_, _, _, except_actions, []} -> action not in except_actions
+          {_, _, _, [], only_actions} -> action in only_actions
+        end)
+      end
 
     run_action_with_plugs(conn, controller, action, plugs)
   end
 
+  # Only the action sets this marker. `:enabled` is not enough, as a plug may also call `send_chunked/3` to reject a request.
+  # The marker holds the controller and action, so that passing the conn to another action doesn't skip its plugs.
+  defp action_streaming?(%Antikythera.Conn{chunked: chunked}, controller, action) do
+    Map.get(chunked, :action_called) == {controller, action}
+  end
+
+  defp call_action(conn, controller, action) do
+    case apply(controller, action, [conn]) do
+      %Antikythera.Conn{chunked: %{enabled: true} = chunked} = conn2 ->
+        # Put the marker on every call, as `send_chunked/3` replaces the whole `chunked` map
+        %Antikythera.Conn{conn2 | chunked: Map.put(chunked, :action_called, {controller, action})}
+
+      conn2 ->
+        conn2
+    end
+  end
+
   defp run_action_with_plugs(conn, controller, action, []) do
-    apply(controller, action, [conn])
+    call_action(conn, controller, action)
   end
 
   defp run_action_with_plugs(conn, controller, action, [{mod, fun, arg, _except, _only} | plugs]) do
