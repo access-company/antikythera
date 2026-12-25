@@ -113,6 +113,10 @@ defmodule Antikythera.Mixfile do
       {:croma, "0.13.0"},
       {:logger_backends, "1.0.1"},
       {:ex_json_schema, "0.11.4"},
+      # Required by ex_json_schema (optionally used by jason and poison); exposed so that gears can use Decimal.
+      # `override: true` is needed because poison optionally requires decimal ~> 2.1.
+      # Gears may use Decimal directly, but must not use poison's Decimal feature; it is unverified against 3.x.
+      {:decimal, "3.1.2", [override: true]},
 
       # tools
       {:exsync, "0.4.1", [only: :dev]},
@@ -150,9 +154,6 @@ defmodule Antikythera.Mixfile do
       {:unicode_util_compat, "0.7.1", [indirect: true]},
       # fast_xml
       {:p1_utils, "1.0.28", [indirect: true]},
-      # jason and ex_json_schema
-      # Gears must not use poison's Decimal feature; its ~> 2.1 constraint is unverified against 3.x.
-      {:decimal, "3.1.2", [indirect: true, override: true]},
 
       # indirect tool deps
       # credo
