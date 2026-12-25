@@ -160,6 +160,12 @@ defmodule Antikythera.Conn do
     put_resp_cookie(conn, name, "", %{max_age: 0})
   end
 
+  @doc """
+  Registers a callback that receives the conn returned by the action and returns the conn to send as the response.
+
+  For an HTTP streaming action, callbacks run only once, after the first call of the action and before the status and
+  headers are sent. See `Antikythera.Controller.Plug` for details.
+  """
   defun register_before_send(%__MODULE__{before_send: before_send} = conn, callback :: (t -> t)) ::
           t do
     %__MODULE__{conn | before_send: [callback | before_send]}
