@@ -252,11 +252,19 @@ defmodule AntikytheraCore.Handler.GearAction.Web do
       end)
     end
 
-    # Clear chunks after sending and store the cowboy_req for final close
+    # Clear chunks after sending and store the cowboy_req for final close.
+    #
+    # Later calls of the action run only what is needed to produce more chunks, as the status and headers have already been sent:
+    # - Plugs are skipped by `Antikythera.Controller.Plug` (it marks the conn when the action starts streaming).
+    # - `before_send` callbacks are cleared here, as they have already run once before the headers were sent.
+    #   Running them again would cause only side effects, e.g. `Antikythera.Plug.Session` saving the session on every call.
+    #   A callback registered on a later call runs once after that call, but its changes to the status and headers don't take effect.
+    # - The gear's `executor_pool_for_web_request/1` callback still runs on every call to check out an executor.
     conn_cleared =
       %Conn{
         conn_after_action
-        | chunked:
+        | before_send: [],
+          chunked:
             conn_after_action.chunked
             |> Map.put(:chunks, [])
             |> Map.put(:cowboy_req, req2_updated)

@@ -34,6 +34,9 @@ defmodule Antikythera.Controller.Plug do
   `Antikythera.Conn.end_chunked/1` is called.
   Plugs run only on the first call, i.e. before the action starts streaming with `Antikythera.Conn.send_chunked/3`.
   Later calls receive the conn returned by the previous call, so values put in `assigns` by plugs are still available.
+  Callbacks registered by `Antikythera.Conn.register_before_send/2` (e.g. by `Antikythera.Plug.Session`) also run only once,
+  after the first call and before the status and headers are sent.
+  They can't modify chunks sent on later calls; filter the data in the action instead.
   A plug that rejects a streaming request with `Antikythera.Conn.send_chunked/3` must also call `Antikythera.Conn.end_chunked/1`;
   otherwise plugs run again on every later call.
   If a check must be repeated while streaming (e.g. session expiry), do it in the action itself.
