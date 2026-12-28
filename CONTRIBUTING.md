@@ -108,6 +108,20 @@ All of them are helpful! Follow the guidelines provided here.
       so that they can be implemented/tested separately, thus can be reviewed/merged steadily.
 - Make use of our [style guide](https://github.com/access-company/antikythera/blob/master/STYLE_GUIDE.md).
 
+#### Git hooks
+
+- When `mix compile` compiles the [`git_hooks`](https://hex.pm/packages/git_hooks) dependency (in the `dev` environment),
+  it installs the git hooks configured in [`config/config.exs`](./config/config.exs):
+    - `pre-push`: scans the commits being pushed (those of the pushed refs not on any remote) for secrets with
+      [gitleaks](https://github.com/gitleaks/gitleaks) ([`script/git_hooks/gitleaks.sh`](./script/git_hooks/gitleaks.sh)).
+      Install gitleaks by e.g. `brew install gitleaks`; the scan is skipped with a warning if it is not installed or older than 8.19.0.
+- The hooks are not installed automatically if `core.hooksPath` is set, since it may be a hooks directory shared by other repositories,
+  if `.git/hooks/pre-push` (or its backup `.git/hooks/pre-push.pre_git_hooks_backup`) exists and is not installed by `git_hooks`, if `MIX_DEPS_PATH` is set, or in CI (`CI` or `JENKINS_HOME` is set).
+- To install the hooks again (e.g. after changing the configuration), run `mix deps.compile git_hooks --force`, which applies the above checks
+  (`mix git_hooks.install` installs the hooks without them).
+- To skip the hooks for a push, run `git push --no-verify`.
+  You need it e.g. on a branch created before the hooks were introduced, where the hooks fail as `git_hooks` is not a dependency.
+
 #### Use `testgear` for testing antikythera's features
 
 - Sometimes it is essential to test features through an actual gear.

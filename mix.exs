@@ -119,6 +119,7 @@ defmodule Antikythera.Mixfile do
       {:ex_doc, "0.40.1", [only: :dev, runtime: false]},
       {:dialyxir, "1.4.7", [only: :dev, runtime: false]},
       {:credo, "1.7.17", [only: :dev, runtime: false]},
+      {:git_hooks, "0.9.0", [only: :dev, runtime: false]},
       {:mix_test_watch, "1.4.0", [only: :dev, runtime: false]},
       # Both are mocking libraries for tests. `mimic` is recommended for new tests since
       # it also supports `async: true`, while `meck` is kept for existing gears.
@@ -171,6 +172,8 @@ defmodule Antikythera.Mixfile do
       {:file_system, "1.1.1", [indirect: true, only: :dev]},
       # dialyxir
       {:erlex, "0.2.8", [indirect: true, only: :dev]},
+      # git_hooks
+      {:recase, "0.9.1", [indirect: true, only: :dev]},
       # yaml_elixir
       {:yamerl, "0.10.0", [indirect: true, only: :test]}
     ]
