@@ -80,3 +80,41 @@
 - Test coverage reports are also essential to monitor code quality.
     - Antikythera uses [`excoveralls`](https://github.com/parroty/excoveralls) as its coverage tool.
       See the documentation of the tool for configuration options using `coveralls.json` file.
+
+### Overriding tool configurations per gear
+
+- Gears have no `config/config.exs`; they use the mix configurations of the antikythera instance.
+- An antikythera instance can let each gear override the configurations of some OTP applications
+  (typically tools such as [`git_hooks`](https://hex.pm/packages/git_hooks)) by listing them in
+  `:gear_overridable_config_apps` of `:antikythera` in its `config.exs`.
+- Then a gear can put `gear_config.exs` (a normal mix config file) at its project root:
+
+    ```elixir
+    import Config
+
+    config :git_hooks,
+      auto_install: true,
+      hooks: [
+        pre_push: [tasks: [{:mix_task, :credo, ["--strict"]}]]
+      ]
+    ```
+
+    - Configuring an application not listed in `:gear_overridable_config_apps` is an error.
+    - The configurations are deep-merged into the instance's ones as in normal mix config files.
+      Note that a list of 2-tuples with atom keys (e.g. `tasks: [{:file, "..."}]` of `git_hooks`) is a keyword list,
+      and if the instance's value is also a keyword list, the two are merged instead of the gear's replacing it:
+      the instance's entries whose keys also appear in the gear's list are dropped, and the others are kept.
+      In particular, an empty list (`[]`) does not clear the instance's keyword list.
+      Any other value (e.g. `tasks` in the example above, which contains a 3-tuple) replaces the instance's one;
+      include the instance's entries in it to keep them (e.g. the instance's pre-push tasks).
+    - Setting `auto_install: true` of `git_hooks` makes it install the hooks when it is compiled,
+      overwriting the existing hooks (it keeps only one backup of each) and writing into the directory of `core.hooksPath` if set.
+      The instance's own installation checks (if any) don't apply to it.
+    - Only the `gear_config.exs` of the top-level gear project is read; those of gear dependencies are ignored.
+    - `config_env/0` returns the Mix env in which the gear's `mix.exs` is loaded, i.e. `MIX_ENV` (`:dev` by default).
+      It does not reflect the preferred env of the task (e.g. `:test` for `$ mix test` without `MIX_ENV`).
+    - It assumes that dependencies are fetched into `deps/` at the project root (i.e. `MIX_DEPS_PATH` is not set).
+    - Mix does not track `gear_config.exs`; recompile the affected dependency after changing it
+      (e.g. `$ mix deps.compile git_hooks --force`).
+      For `git_hooks`, `$ mix git_hooks.install` suffices if only `:hooks` is changed,
+      but it does not apply compile-time configurations such as `:auto_install`.

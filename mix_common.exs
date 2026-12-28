@@ -301,6 +301,64 @@ defmodule Antikythera.GearProject do
     config_path = Path.join([antikythera_instance_dir(instance_name), "config", "config.exs"])
     configs = Config.Reader.read!(config_path)
     Application.put_all_env(configs, persistent: true)
+    load_gear_local_mix_config_file!(configs, gear_local_mix_config_path(), toplevel_mix_env())
+  end
+
+  @doc """
+  Loads `gear_config.exs` at `path` (if any) with `config_env/0` being `env` and applies the mix configurations in it.
+
+  Only the OTP applications listed in `:gear_overridable_config_apps` of `:antikythera` in `instance_configs`
+  can be configured; configuring any other application, or any error in the file, makes mix exit.
+  The configurations are deep-merged into those in `instance_configs` as in normal mix config files.
+  Nothing is loaded if the instance allows no application.
+  """
+  @spec load_gear_local_mix_config_file!(Keyword.t(Keyword.t()), Path.t(), atom) :: :ok
+  def load_gear_local_mix_config_file!(instance_configs, path, env) do
+    allowed_apps = get_in(instance_configs, [:antikythera, :gear_overridable_config_apps]) || []
+
+    if allowed_apps != [] and File.regular?(path) do
+      gear_configs = read_gear_local_mix_config_file!(path, env, allowed_apps)
+      merged = Config.Reader.merge(Keyword.take(instance_configs, allowed_apps), gear_configs)
+      Application.put_all_env(merged, persistent: true)
+    end
+
+    :ok
+  end
+
+  defp read_gear_local_mix_config_file!(path, env, allowed_apps) do
+    gear_configs = Config.Reader.read!(path, env: env, target: Mix.target())
+
+    case Keyword.keys(gear_configs) -- allowed_apps do
+      [] ->
+        gear_configs
+
+      rejected_apps ->
+        raise "it may only configure #{inspect(allowed_apps)}, but it configures #{inspect(rejected_apps)}"
+    end
+  rescue
+    e ->
+      # Gears' `mix.exs` rescue any exception to fall back to their initial setup project, which hides the error.
+      # Exit instead so that the error is reported.
+      Mix.shell().error("Invalid #{path}: #{Exception.message(e)}")
+      exit({:shutdown, 1})
+  end
+
+  defp toplevel_mix_env() do
+    # Mix evaluates `mix.exs` of gear dependencies with their own `Mix.env()` (`:prod` by default),
+    # so record `Mix.env()` while evaluating the top-level gear's `mix.exs`, i.e. while no project is pushed yet.
+    key = {__MODULE__, :toplevel_mix_env}
+
+    if Mix.Project.get() == nil do
+      :persistent_term.put(key, Mix.env())
+    end
+
+    :persistent_term.get(key, Mix.env())
+  end
+
+  defp gear_local_mix_config_path() do
+    # When `use`d by a gear, this file resides in "deps/antikythera/" of the top-level gear,
+    # even when the gear being loaded is a gear dependency; read only the top-level gear's file.
+    Path.join([__DIR__, "..", "..", "gear_config.exs"]) |> Path.expand()
   end
 
   def get_antikythera_instance_project_settings!(instance_name) do
