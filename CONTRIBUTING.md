@@ -112,15 +112,37 @@ All of them are helpful! Follow the guidelines provided here.
 
 - When `mix compile` compiles the [`git_hooks`](https://hex.pm/packages/git_hooks) dependency (in the `dev` environment),
   it installs the git hooks configured in [`config/config.exs`](./config/config.exs):
-    - `pre-push`: scans the commits being pushed (those of the pushed refs not on any remote) for secrets with
-      [gitleaks](https://github.com/gitleaks/gitleaks) ([`script/git_hooks/gitleaks.sh`](./script/git_hooks/gitleaks.sh)).
-      Install gitleaks by e.g. `brew install gitleaks`; the scan is skipped with a warning if it is not installed or older than 8.19.0.
+    - `pre-push`: scans the commits being pushed for secrets with gitleaks; see [Secret scanning](#secret-scanning).
 - The hooks are not installed automatically if `core.hooksPath` is set, since it may be a hooks directory shared by other repositories,
   if `.git/hooks/pre-push` (or its backup `.git/hooks/pre-push.pre_git_hooks_backup`) exists and is not installed by `git_hooks`, if `MIX_DEPS_PATH` is set, or in CI (`CI` or `JENKINS_HOME` is set).
 - To install the hooks again (e.g. after changing the configuration), run `mix deps.compile git_hooks --force`, which applies the above checks
   (`mix git_hooks.install` installs the hooks without them).
 - To skip the hooks for a push, run `git push --no-verify`.
   You need it e.g. on a branch created before the hooks were introduced, where the hooks fail as `git_hooks` is not a dependency.
+
+#### Secret scanning
+
+- The `pre-push` hook scans the commits being pushed with [gitleaks](https://github.com/gitleaks/gitleaks)
+  ([`script/git_hooks/gitleaks.sh`](./script/git_hooks/gitleaks.sh)) and aborts the push if it finds a possible secret
+  (API keys, AWS access keys, Slack webhook URLs, private keys, ...).
+- Install gitleaks 8.19.0 or later (e.g. `brew install gitleaks`, or a binary from the [releases](https://github.com/gitleaks/gitleaks/releases)).
+  If gitleaks is not installed or fails (e.g. it is older than 8.19.0), the hook aborts any push that has new commits, instead of silently skipping the scan.
+- What is scanned: only the commits of the pushed refs that are not on any remote-tracking branch yet (`git log <pushed commit> --not --remotes`).
+  Commits that were already pushed are not scanned again, so findings in old history do not block your push.
+  For merge commits, what the merge adds on top of the automatic merge (e.g. conflict resolutions) is scanned (`git log --diff-merges=remerge`, git 2.36+).
+- When the push is aborted:
+    - A real secret: remove it from the commits (`git commit --amend`, `git rebase -i`, ...).
+      If it was ever pushed anywhere, revoke it, because it stays in git history.
+    - A false positive: append a `gitleaks:allow` comment to the line.
+    - An emergency: `GITLEAKS_SKIP=1 git push` (or `git push --no-verify`) skips the scan.
+- To scan locally without pushing:
+
+  ```shell
+  gitleaks git --redact --log-opts="HEAD --not --remotes" .   # unpushed commits
+  gitleaks git --redact --staged .                            # staged changes
+  ```
+
+- The hook runs only where it is installed, and `--no-verify` skips it; it catches mistakes but does not enforce anything on the server side.
 
 #### Use `testgear` for testing antikythera's features
 
